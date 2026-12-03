@@ -9,8 +9,8 @@ The events come from the Task API ([task-api repo link](https://github.com/Gajen
 ```text
 Task API → Kafka topic: task-events → notification-service (group: notification-service)
                                           ├─ success → commit offset
-                                          ├─ invalid JSON → [DLQ topic name] → commit offset
-                                          └─ fails after 3 retries → [DLQ topic name] → commit offset
+                                          ├─ invalid JSON → task-events-dlq → commit offset
+                                          └─ fails after 3 retries → task-events-dlq → commit offset
 ```
 
 ## Run it
@@ -22,11 +22,11 @@ docker compose up -d
 2. Create the topics (3 partitions lets you run up to 3 consumers in one group):
 ```bash
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic task-events --partitions 3
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic [dlq-topic-name]
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic task-events-dlq
 ```
 3. Start the consumer:
 ```bash
-go run .
+go run ./notification-service
 ```
 4. Send an event by creating a task through the Task API running on your host, or publish a test message with the console producer.
 
@@ -41,7 +41,7 @@ docker exec -it kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-serve
 ## Design decisions
 
 - Offsets are committed after processing (`FetchMessage` then `CommitMessages`). A crash before the commit means the message is redelivered, so the service is at-least-once.
-- A message that fails parsing or exhausts its retries goes to the dead-letter topic. The offset is committed only if the dead-letter publish succeeds, so a broken DLQ never silently drops a message.
+- A message that fails parsing or exhausts its retries goes to the dead-letter topic. The offset is committed only if the dead-letter publish succeeds. If it fails, the service stops without committing, so the message is redelivered on restart instead of being skipped by a later commit.
 - Retry backoff grows by one second per attempt (1s, 2s, 3s).
 - Consumer scaling is capped by partition count. One partition per active consumer in the group.
 
@@ -50,6 +50,6 @@ docker exec -it kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-serve
 - The "notification" is simulated: it logs a line and sends no real email.
 - Processing is not idempotent. A redelivered message sends a duplicate notification.
 - Because the simulated send never fails, the retry path only runs if you change that function. Only the invalid-JSON path reaches the DLQ today.
-- A read error from Kafka stops the whole service.
+- A Kafka read error or a failed dead-letter publish stops the whole service.
 - Kafka runs without a volume, so data is lost when the container is removed.
 - The broker address is hard-coded to `localhost:9092`.

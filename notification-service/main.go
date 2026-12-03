@@ -29,41 +29,43 @@ func sendNotification(task *TaskEvent) error {
 	return nil
 }
 
-func sendToDLQ(ctx context.Context, reader *kafka.Reader, dlq *producer.DLQProducer, msg kafka.Message, reason string) {
+func sendToDLQ(ctx context.Context, reader *kafka.Reader, dlq *producer.DLQProducer, msg kafka.Message, reason string) error {
 	slog.Error("Sending message to DLQ", "reason", reason, "offset", msg.Offset)
 
 	if err := dlq.PublishToDLQ(msg); err != nil {
-		// DLQ itself failed - log and DON'T commit
-		// Message will be redelivered and retried
-		slog.Error("DLQ publish failed", "error", err)
-		return
+		// Do not commit and do not move on: a later commit on this partition
+		// would skip this message. Stopping means it is redelivered on restart.
+		return fmt.Errorf("DLQ publish failed for offset %d: %w", msg.Offset, err)
 	}
 
 	if err := reader.CommitMessages(ctx, msg); err != nil {
 		slog.Error("Commit after DLQ failed", "error", err)
 	}
+	return nil
 }
 
+// processWithRetry makes one attempt plus up to maxRetries retries,
+// waiting 1s, 2s, 3s... before each retry.
 func processWithRetry(task *TaskEvent, maxRetries int) error {
-	for i := range maxRetries {
-		err := sendNotification(task)
-		if err == nil {
+	var err error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+
+		if err = sendNotification(task); err == nil {
 			return nil
 		}
 
 		slog.Warn(
-			"Notification failed, retrying",
-			"attempt", i+1,
+			"Notification failed",
+			"attempt", attempt+1,
 			"task_id", task.ID,
 			"error", err,
 		)
-
-		if i < maxRetries {
-			time.Sleep(time.Duration(i+1) * time.Second)
-		}
 	}
 
-	return fmt.Errorf("failed after %d retries", maxRetries)
+	return fmt.Errorf("failed after %d retries: %w", maxRetries, err)
 }
 
 func main() {
@@ -87,7 +89,9 @@ func main() {
 		task := &TaskEvent{}
 
 		if err := json.Unmarshal(msg.Value, task); err != nil {
-			sendToDLQ(context.Background(), reader, dlqProducer, msg, "unmarshal failed")
+			if err := sendToDLQ(context.Background(), reader, dlqProducer, msg, "unmarshal failed"); err != nil {
+				log.Fatal(err)
+			}
 			continue
 		}
 
@@ -98,7 +102,9 @@ func main() {
 				err,
 			)
 
-			sendToDLQ(context.Background(), reader, dlqProducer, msg, "max retries exceeded")
+			if err := sendToDLQ(context.Background(), reader, dlqProducer, msg, "max retries exceeded"); err != nil {
+				log.Fatal(err)
+			}
 			continue
 		}
 
